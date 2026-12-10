@@ -146,6 +146,8 @@ Với mỗi giờ $t$ (chỉ dùng dữ liệu ≤ $t$):
 - **+22,5 rồi chia 45:** mỗi hướng chiếm cung 45°, hướng N là $[337{,}5°, 22{,}5°)$; cộng 22,5 để cung này bắt đầu từ 0.
 - `pm25_lag_0` = giá trị cùng giờ của **ngày trước** so với thời điểm dự báo → Persistence $\hat y_{t+24} = y_t$ chính là
   **seasonal naive** với chu kỳ 24.
+- **Vì sao `LAGS` dừng ở 23 (không có 24):** cửa sổ 24 giờ gần nhất gồm $t-0 \dots t-23$; còn thông tin tại $t-24$ đã nằm trong
+  `pm25_diff_24` $= y_t - y_{t-24}$ (đưa thêm `pm25_lag_24` sẽ tạo đa cộng tuyến hoàn hảo $y_t - (y_t - y_{t-24}) = y_{t-24}$ cho Ridge).
 - `make_dataset`: `target = pm25_raw.shift(-24)` (giá trị **đo** lúc $t+24$); bỏ dòng thiếu target hoặc thiếu `pm25_lag_0`.
 
 ### 2.5 Chia tập: `dev_test_split`, `walk_forward_folds`
@@ -193,6 +195,9 @@ class IQRClipper(BaseEstimator, TransformerMixin):
 - 23 cột gốc → 39 cột sau one-hot (cell in ra).
 - **Không rò rỉ:** mọi tham số (median, biên IQR, μ, σ, danh mục) học bằng `fit` trên **cửa sổ train của từng lần fit**
   (Train$_m$ trong walk-forward, cả Development cho mô hình cuối); dữ liệu đánh giá chỉ `transform`.
+- **Vì sao mô hình cây cũng đi qua `IQRClipper` + `StandardScaler`:** cây quyết định chẻ nút theo thứ tự giá trị nên bất biến với phép chuẩn hoá
+  đơn điệu tăng `StandardScaler` (và gần như không đổi với `IQRClipper(k=3)` ở 0,5–1% điểm cực đoan); hai bước này bắt buộc cho `Ridge`, dùng
+  chung một `ColumnTransformer` giúp cả 3 mô hình nhận đúng cùng 39 cột đầu vào đồng nhất.
 
 ---
 
@@ -213,12 +218,20 @@ class IQRClipper(BaseEstimator, TransformerMixin):
 - $\mathrm{MAE} = \frac1n\sum|y_i - \hat y_i|$ (cùng đơn vị µg/m³, ít nhạy ngoại lai) — **chỉ số chính**.
 - $\mathrm{RMSE} = \sqrt{\frac1n\sum(y_i - \hat y_i)^2}$ (phạt lỗi lớn mạnh hơn).
 - $R^2 = 1 - \frac{\sum(y_i-\hat y_i)^2}{\sum(y_i-\bar y)^2}$, $\bar y$ = trung bình của **chính tập đang đánh giá**.
-  $R^2 < 0$ nghĩa là dự báo tệ hơn việc luôn đoán $\bar y$ (Persistence của HCMC trên Test: −0,160).
+  $R^2 < 0$ nghĩa là dự báo tệ hơn việc luôn đoán $\bar y$ (Persistence của HCMC: walk-forward −0,030, Test −0,160).
+  *Liên hệ toán học với tự tương quan:* với Persistence $\hat y_{t+24} = y_t$, $\mathbb{E}[(Y_{t+24}-Y_t)^2] \approx 2\sigma^2(1-\rho_{24})
+  \implies R^2 \approx 2\rho_{24} - 1 < 0$ khi $\rho_{24} < 0{,}5$ (khớp EDA: HCMC $\rho_{24} = 0{,}47 < 0{,}5$, Hà Nội $\rho_{24} = 0{,}59 > 0{,}5$).
 - **Bias** (bảng mới ở 3.2): $\frac{1}{|\text{Val}_m|}\sum_{i\in \text{Val}_m}(\hat y_i - y_i)$; âm = dự báo thấp trung bình.
 
-**Hỏi:** *Sao chọn theo MAE mà không theo RMSE?* → Dễ hiểu (sai trung bình bao nhiêu µg/m³), và với phân phối lệch phải
-RMSE bị vài đỉnh chi phối. Hệ quả: tối thiểu MAE khiến mô hình học **trung vị có điều kiện** → kéo dự báo về giữa,
-dự báo thấp giờ ô nhiễm (thấy rõ ở 4.5).
+**Hỏi:** *Sao chọn mô hình theo MAE mà không theo RMSE, và phân biệt hàm loss lúc `fit` với metric chấm điểm thế nào?*
+→ **Phân biệt rõ trong code:** lúc `fit`, cả 3 mô hình ML (`Ridge`, `RandomForestRegressor`, `HistGradientBoostingRegressor`) đều tối ưu hàm mất mát
+mặc định là **sai số bình phương (`squared_error` / MSE)** nên học **kỳ vọng có điều kiện** $\mathbb{E}[Y_{t+24} \mid X_t]$; còn **MAE** được dùng
+để học trọng số $w$ của `NaiveBlend`, làm tiêu chí chấm `GridSearchCV` và chọn mô hình tốt nhất trên walk-forward (vì cùng đơn vị µg/m³ và không bị vài đỉnh
+ngoại lai chi phối như RMSE).
+*Hệ quả kéo dự báo về giữa (thấy rõ ở 4.4–4.5):* khi dự báo xa 24h có nhiễu lớn ($r_{24} \approx 0{,}47\text{–}0{,}59$), kỳ vọng có điều kiện
+$\hat Y = \mathbb{E}[Y \mid X]$ tự co về trung bình (**regression to the mean**, do $\mathrm{Var}(\mathbb{E}[Y\mid X]) < \mathrm{Var}(Y)$ theo định luật
+phương sai toàn phần), cộng thêm việc chọn siêu tham số theo MAE ưu tiên cây nông/mượt (`max_leaf_nodes=4`, `max_depth=4` hoặc `8`) → đường dự báo phẳng hơn
+thực tế và dự báo thấp các giờ ô nhiễm nặng.
 
 ### 3.3 Ba mô hình
 - **Ridge:** $\min_{w,b} \|y - Xw - b\|_2^2 + \alpha\|w\|_2^2$ (intercept $b$ không bị phạt). Nghiệm đóng
@@ -336,7 +349,7 @@ Demo dùng lịch sử kết thúc 24h trước giá trị đo cuối cùng đ�
 4. Không phân biệt được các mô hình ML ở cả hai thành phố; Ridge thậm chí tốt nhất trên Test ở Hà Nội.
 5. Hyperparameter tune trên cả Development → walk-forward hơi lạc quan; nhiều tham số ở biên grid.
 6. ML phản ứng chậm khi mức ô nhiễm đổi (bias theo tháng); thời tiết dùng giá trị đo tại $t$, không phải dự báo cho $t+24$.
-7. Tối thiểu MAE → dự báo thấp giờ ô nhiễm (Hà Nội: 46/215 giờ "Unhealthy" đúng dải); chưa dùng được để cảnh báo sớm.
+7. Hiệu ứng co về trung bình khi dự báo xa có nhiễu (mô hình fit bằng MSE học $\mathbb{E}[Y\mid X]$ + cây nông chọn theo MAE) → dự báo thấp giờ ô nhiễm (Hà Nội: 46/215 giờ "Unhealthy" đúng dải); chưa dùng được để cảnh báo sớm.
 
 ## 6. Câu hỏi nhanh – trả lời một câu
 | Câu hỏi | Trả lời |
